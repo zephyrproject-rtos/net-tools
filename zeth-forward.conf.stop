@@ -1,0 +1,28 @@
+# Undo zeth-forward.conf. net-setup.sh removes the zeth interface itself.
+
+INTERFACE="$1"
+
+NETNS="zfwd"
+VETH_HOST="zfwd0"
+
+for cmd in iptables ip6tables; do
+    for dir in "-i $INTERFACE -o $VETH_HOST" "-i $VETH_HOST -o $INTERFACE"; do
+	while $cmd -C FORWARD $dir -j ACCEPT > /dev/null 2>&1; do
+	    $cmd -D FORWARD $dir -j ACCEPT
+	done
+    done
+done
+
+sysctl -q -w net.ipv4.conf.$INTERFACE.forwarding=0
+if [ -f /proc/sys/net/ipv6/conf/$INTERFACE/force_forwarding ]; then
+    sysctl -q -w net.ipv6.conf.$INTERFACE.force_forwarding=0
+fi
+
+# Stop the iperf servers, then remove the namespace together with the veth pair
+PIDS=$(ip netns pids $NETNS 2>/dev/null)
+if [ -n "$PIDS" ]; then
+    kill $PIDS
+    sleep 1
+fi
+
+ip netns del $NETNS 2>/dev/null
