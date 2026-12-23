@@ -12,10 +12,8 @@
  * than to the wildcard address and so never sees a query addressed to it.
  *
  * The tester's own port is ephemeral rather than 5353, so every query here is
- * a legacy unicast query in the sense of RFC 6762 6.7. The hostname side of
- * the responder adapts its answer to one; the service discovery side does not,
- * and that divergence is recorded in f_check_legacy_shape below rather than
- * asserted away.
+ * a legacy unicast query in the sense of RFC 6762 6.7, and the answer has to
+ * be one such a querier can read. f_check_legacy_shape below checks that.
  *
  * The system under test is tests/net/conformance/dnssd in the Zephyr tree.
  */
@@ -224,69 +222,69 @@ function f_srv_port(in ResourceRecord p_rr) runs on DNSSD_MTC return integer
 	return oct2int(substr(v_data, 4, 2));
 }
 
-/* What an answer to a legacy unicast query looks like today.
+/* Check that an answer has the form RFC 6762 6.7 asks for.
  *
- * RFC 6762 6.7 asks for an answer such a querier can read: the identifier it
- * used echoed back, the question repeated, and a time to live short enough
- * that a cache which knows nothing of multicast DNS does not hold the record
- * for hours.
- *
- * The hostname side of the responder does all of that. The service discovery
- * side builds its own messages and does none of it: it answers with the
- * identifier zero, no question section, the cache flush bit set on the records
- * that belong to one instance, and the lifetimes it would have used for a
- * multicast answer. Asserting the standard here would leave a test that
- * fails until somebody fixes it, so what is asserted is what it does, and the
- * divergence is recorded rather than lost. Each check says what would have to
- * change with it.
- *
- * The pointer record is checked as correct rather than recorded: it goes out
- * without the cache flush bit, which is right in any answer, because several
- * instances of a service share that name. RFC 6762 10.2.
+ * A legacy querier matches an answer to its question by the identifier it
+ * chose and by the question coming back. It would read the cache flush bit as
+ * part of the class, and it hears no announcement that would correct what it
+ * holds, so the bit stays clear and the time to live stays short on every
+ * record, in whichever section it is.
  */
-function f_check_legacy_shape(in PDU_DNS p_pdu, in integer p_id)
+function f_check_legacy_shape(in PDU_DNS p_pdu, in charstring p_name,
+			      in RRType p_type, in integer p_id)
 runs on DNSSD_MTC
 {
-	var ResourceRecords v_all := f_all_records(p_pdu);
+	var ResourceRecords v_all := p_pdu.answers & p_pdu.nameServerRecords &
+				     p_pdu.additionalRecords;
 
-	if (p_pdu.header.id == p_id and p_id != 0) {
-		setverdict(fail, "the answer now echoes the identifier of the "&
-			   "query, which RFC 6762 6.7 asks for and this suite "&
-			   "records as not happening: update the test and the "&
-			   "known gaps");
+	if (p_pdu.header.id != p_id) {
+		setverdict(fail, "the answer carries identifier ",
+			   p_pdu.header.id, " rather than the ", p_id,
+			   " that was asked with, so the querier cannot tell "&
+			   "what it answers");
 	}
-	if (lengthof(p_pdu.queries) != 0) {
-		setverdict(fail, "the answer now repeats the question, which "&
-			   "RFC 6762 6.7 asks for and this suite records as not "&
-			   "happening: update the test and the known gaps");
+
+	if (p_pdu.header.qdCount != 1 or lengthof(p_pdu.queries) != 1) {
+		setverdict(fail, "the answer does not repeat the question, so "&
+			   "the querier cannot tell what was asked");
+	} else {
+		if (p_pdu.queries[0].qName != p_name) {
+			setverdict(fail, "the repeated question asks about ",
+				   p_pdu.queries[0].qName, " rather than ",
+				   p_name);
+		}
+		if (p_pdu.queries[0].qType != p_type) {
+			setverdict(fail, "the repeated question has type ",
+				   p_pdu.queries[0].qType, " rather than ",
+				   p_type);
+		}
+		if (p_pdu.queries[0].qClass != c_class_in) {
+			setverdict(fail, "the repeated question has class ",
+				   p_pdu.queries[0].qClass, " rather than IN");
+		}
 	}
+
 	if (lengthof(v_all) == 0) {
 		setverdict(fail, "the answer carries no records at all");
 		return;
 	}
 
 	for (var integer i := 0; i < lengthof(v_all); i := i + 1) {
-		if (oct2int(v_all[i].ttl) <= c_mdns_legacy_ttl) {
-			setverdict(fail, "a record now lives only ",
-				   oct2int(v_all[i].ttl), " seconds, which is "&
-				   "what RFC 6762 6.7 asks of an answer to a "&
-				   "legacy query and this suite records as not "&
-				   "happening: update the test and the known gaps");
+		if (v_all[i].rrClass != c_class_in) {
+			setverdict(fail, "the record of type ",
+				   v_all[i].rrType, " for ", v_all[i].name,
+				   " has class ", v_all[i].rrClass,
+				   " rather than IN; the "&
+				   "cache flush bit does not belong in an "&
+				   "answer to a legacy query");
 		}
-
-		if (v_all[i].rrType == DNS_PTR) {
-			if (v_all[i].rrClass != c_class_in) {
-				setverdict(fail, "the pointer record carries the "&
-					   "cache flush bit, which RFC 6762 10.2 "&
-					   "keeps clear because several instances "&
-					   "share that name");
-			}
-		} else if (v_all[i].rrClass == c_class_in) {
-			setverdict(fail, "the record for ", v_all[i].name,
-				   " now leaves the cache flush bit clear, which "&
-				   "RFC 6762 6.7 asks of an answer to a legacy "&
-				   "query and this suite records as not "&
-				   "happening: update the test and the known gaps");
+		if (oct2int(v_all[i].ttl) > c_mdns_legacy_ttl) {
+			setverdict(fail, "the record of type ",
+				   v_all[i].rrType, " for ", v_all[i].name,
+				   " has time to live ",
+				   oct2int(v_all[i].ttl), " s, more than the ",
+				   c_mdns_legacy_ttl, " s a legacy querier "&
+				   "should be given");
 		}
 	}
 }
@@ -398,19 +396,20 @@ testcase tc_unknown_service_is_ignored() runs on DNSSD_MTC
 	f_close();
 }
 
-/* The answer to a legacy unicast query, as it is rather than as RFC 6762 6.7
- * asks. See f_check_legacy_shape for why it is written this way round.
+/* A querier that asked from an ephemeral port gets an answer it can match to
+ * its question and cache safely. RFC 6762 6.7.
  */
-testcase tc_legacy_query_answer_is_not_adapted() runs on DNSSD_MTC
+testcase tc_legacy_query_is_answered_conventionally() runs on DNSSD_MTC
 {
+	const integer c_id := 4660;
 	var PDU_DNS v_rsp;
 
 	f_open();
 
-	f_send_query(tsp_service_type, DNS_PTR, 4660);
+	f_send_query(tsp_service_type, DNS_PTR, c_id);
 	v_rsp := f_await_response();
 
-	f_check_legacy_shape(v_rsp, 4660);
+	f_check_legacy_shape(v_rsp, tsp_service_type, DNS_PTR, c_id);
 
 	setverdict(pass);
 	f_close();
@@ -422,7 +421,7 @@ control {
 	execute(tc_answer_carries_the_service_details());
 	execute(tc_answer_carries_the_address());
 	execute(tc_unknown_service_is_ignored());
-	execute(tc_legacy_query_answer_is_not_adapted());
+	execute(tc_legacy_query_is_answered_conventionally());
 }
 
 }
